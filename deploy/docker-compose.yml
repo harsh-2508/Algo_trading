@@ -1,0 +1,67 @@
+version: "3.9"
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    container_name: kotak-algo-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: kotak-algo-tsdb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: algo
+      POSTGRES_PASSWORD: algo_secret_pass
+      POSTGRES_DB: kotak_algo
+      TZ: Asia/Kolkata
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - tsdb_data:/var/lib/postgresql/data
+      - ../sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U algo -d kotak_algo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  algo-engine:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kotak-algo-engine
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    ulimits:
+      memlock: -1
+      nofile:
+        soft: 65535
+        hard: 65535
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+volumes:
+  redis_data:
+  tsdb_data:

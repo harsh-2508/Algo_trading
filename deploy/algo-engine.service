@@ -1,0 +1,37 @@
+[Unit]
+Description=Kotak Neo Ultra-Low-Latency Intraday Algo Trading Engine (AWS Mumbai ap-south-1)
+Documentation=https://github.com/kotak-algo-platform
+After=network-online.target chrony.service redis-server.service postgresql.service
+Wants=network-online.target chrony.service
+
+[Service]
+Type=simple
+User=algo
+Group=algo
+WorkingDirectory=/opt/kotak-algo-platform
+EnvironmentFile=/opt/kotak-algo-platform/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=NUMBA_CACHE_DIR=/var/cache/kotak-algo/numba
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+
+# Pre-warm static IP & chrony NTP clock sync sanity before launch
+ExecStartPre=/usr/bin/chronyc waitsync 10 0.05
+ExecStart=/opt/kotak-algo-platform/.venv/bin/python -m backend.main
+ExecStop=/bin/kill -SIGTERM $MAINPID
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+LimitNOFILE=65535
+LimitMEMLOCK=infinity
+Nice=-10
+IOSchedulingClass=realtime
+IOSchedulingPriority=0
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kotak-algo-engine
+
+[Install]
+WantedBy=multi-user.target

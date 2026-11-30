@@ -1,0 +1,37 @@
+strategies:
+  orb_vwap_momentum:
+    enabled: true
+    timeframe_sec: 300 # 5-minute primary execution bar
+    orb_minutes: 15
+    ema_fast: 9
+    ema_slow: 21
+    atr_period: 14
+    supertrend_period: 10
+    supertrend_multiplier: 3.0
+    adx_period: 14
+    min_adx_trend: 20.0
+    volume_surge_mult: 1.30
+    stop_atr_mult: 1.50
+    target_r_mult: 2.50
+    min_orb_range_pct: 0.25
+    max_orb_range_pct: 2.20
+    cooldown_bars: 3
+
+  vwap_mean_reversion:
+    enabled: true
+    timeframe_sec: 180 # 3-minute execution bar
+    vwap_z_entry: 2.0
+    rsi_period: 14
+    rsi_overbought: 72.0
+    rsi_oversold: 28.0
+    adx_period: 14
+    max_adx_mean_revert: 22.0
+    atr_period: 14
+    stop_atr_mult: 1.25
+    cooldown_bars: 4
+
+regime_detector:
+  adx_trend_threshold: 23.0
+  adx_chop_floor: 14.0
+  ema_slope_threshold_pct: 0.04
+  bb_squeeze_atr_ratio: 0.65

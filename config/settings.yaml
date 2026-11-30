@@ -1,0 +1,112 @@
+app:
+  name: kotak-algo-platform
+  region: ap-south-1
+  timezone: Asia/Kolkata
+  trading_mode: paper # live | paper | backtest
+
+schedule:
+  bootstrap_time_ist: "08:45:00"
+  market_open_ist: "09:15:00"
+  orb_end_ist: "09:30:00"
+  new_entry_cutoff_ist: "15:05:00"
+  auto_square_off_ist: "15:12:00"
+  market_close_ist: "15:30:00"
+  eod_report_ist: "15:35:00"
+  nse_holidays_2026:
+    - "2026-01-26" # Republic Day
+    - "2026-02-26" # Mahashivratri
+    - "2026-03-03" # Holi
+    - "2026-03-26" # Shri Ram Navami
+    - "2026-03-31" # Mahavir Jayanti
+    - "2026-04-03" # Good Friday
+    - "2026-04-14" # Dr. B.R. Ambedkar Jayanti
+    - "2026-05-01" # Maharashtra Day
+    - "2026-05-28" # Bakri Id
+    - "2026-06-26" # Muharram
+    - "2026-09-14" # Ganesh Chaturthi
+    - "2026-10-02" # Mahatma Gandhi Jayanti
+    - "2026-10-20" # Dussehra
+    - "2026-11-08" # Diwali Laxmi Pujan
+    - "2026-11-10" # Diwali Balipratipada
+    - "2026-11-24" # Gurunanak Jayanti
+    - "2026-12-25" # Christmas
+
+broker:
+  ip_check_urls:
+    - "https://checkip.amazonaws.com"
+    - "https://api.ipify.org"
+  ip_check_timeout_sec: 3.0
+  scrip_master_refresh_hour_ist: 8
+  stale_tick_threshold_ms: 5000
+  ws_reconnect_backoff_ms: 500
+  ws_max_reconnect_attempts: 50
+  reconcile_interval_sec: 5.0
+  default_product: MIS
+
+risk:
+  total_capital_inr: 500000.0
+  risk_per_trade_pct: 0.75
+  max_daily_drawdown_pct: 2.50
+  max_daily_loss_inr: 12500.0
+  max_open_positions: 5
+  max_position_notional_inr: 250000.0
+  max_portfolio_exposure_inr: 1000000.0
+  max_orders_per_second: 8.0
+  mpp_buffer_pct: 0.20
+  max_spread_bps: 25.0
+  fat_finger_deviation_pct: 5.0
+  min_atr_stop_pct: 0.25
+  max_atr_stop_pct: 3.00
+
+execution:
+  default_tick_size: 0.05
+  iceberg_slice_delay_ms: 150
+  order_ack_timeout_ms: 3000
+  breakeven_trigger_r: 1.0
+  breakeven_buffer_pct: 0.05
+  trailing_atr_multiplier: 1.5
+
+storage:
+  ring_buffer_capacity: 512
+  tsdb_batch_size: 500
+  tsdb_flush_interval_ms: 250
+  redis_tick_ttl_sec: 300
+
+universe:
+  symbols:
+    - symbol: RELIANCE
+      exchange: NSE_CM
+      trading_symbol: RELIANCE-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000
+    - symbol: HDFCBANK
+      exchange: NSE_CM
+      trading_symbol: HDFCBANK-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000
+    - symbol: ICICIBANK
+      exchange: NSE_CM
+      trading_symbol: ICICIBANK-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000
+    - symbol: INFY
+      exchange: NSE_CM
+      trading_symbol: INFY-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000
+    - symbol: TCS
+      exchange: NSE_CM
+      trading_symbol: TCS-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000
+    - symbol: SBIN
+      exchange: NSE_CM
+      trading_symbol: SBIN-EQ
+      lot_size: 1
+      tick_size: 0.05
+      freeze_qty: 100000

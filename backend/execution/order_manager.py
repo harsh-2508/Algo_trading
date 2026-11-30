@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+import math
+import uuid
+
+from backend.broker.base import BrokerInterface
+from backend.core.clock import MarketClock
+from backend.core.config import ExecutionConfig
+from backend.core.logger import MicrosecondProfiler, get_logger
+from backend.core.models import (
+    Instrument,
+    OrderRequest,
+    OrderState,
+    OrderStatus,
+    OrderType,
+    ProductType,
+    RiskDecision,
+    Signal,
+    SignalAction,
+    Tick,
+    Validity,
+)
+from backend.risk.firewall import RiskFirewall
+from backend.risk.rate_limiter import TokenBucketRateLimiter
+from backend.storage.redis_store import RedisStore
+from backend.storage.tsdb_writer import TSDBWriter
+
+logger = get_logger(__name__)
+
+VALID_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
+    OrderStatus.CREATED: {
+        OrderStatus.RISK_APPROVED,
+        OrderStatus.RISK_REJECTED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.RISK_APPROVED: {
+        OrderStatus.RATE_LIMITED,
+        OrderStatus.SUBMITTED,
+        OrderStatus.REJECTED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.RATE_LIMITED: {
+        OrderStatus.SUBMITTED,
+        OrderStatus.REJECTED,
+        OrderStatus.CANCELLED,
+    },
+    OrderStatus.SUBMITTED: {
+        OrderStatus.OPEN,
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCEL_PENDING,
+        OrderStatus.CANCELLED,
+        OrderStatus.REJECTED,
+        OrderStatus.EXPIRED,
+    },
+    OrderStatus.OPEN: {
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCEL_PENDING,
+        OrderStatus.CANCELLED,
+        OrderStatus.REJECTED,
+        OrderStatus.EXPIRED,
+    },
+    OrderStatus.PARTIALLY_FILLED: {
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED,
+        OrderStatus.CANCEL_PENDING,
+        OrderStatus.CANCELLED,
+        OrderStatus.EXPIRED,
+    },
+    OrderStatus.CANCEL_PENDING: {
+        OrderStatus.CANCELLED,
+        OrderStatus.FILLED,
+        OrderStatus.PARTIALLY_FILLED,
+        OrderStatus.REJECTED,
+    },
+    OrderStatus.RISK_REJECTED: set(),
+    OrderStatus.FILLED: set(),
+    OrderStatus.CANCELLED: set(),
+    OrderStatus.REJECTED: set(),
+    OrderStatus.EXPIRED: set(),
+}
+
+
+class IllegalStateTransitionError(RuntimeError):
+    """Raised on invalid Order FSM transition."""
+
+
+FillCallback = Callable[[OrderState], Awaitable[None]]
+
+
+class OrderManager:
+    """Async Order State Machine with SEBI 8 OPS Throttling & Freeze-Qty Iceberg Slicing."""
+
+    def __init__(
+        self,
+        broker: BrokerInterface,
+        risk_firewall: RiskFirewall,
+        rate_limiter: TokenBucketRateLimiter,
+        redis_store: RedisStore,
+        tsdb_writer: TSDBWriter,
+        clock: MarketClock,
+        exec_config: ExecutionConfig | None = None,
+        profiler: MicrosecondProfiler | None = None,
+        algo_tag: str = "KOTAK_ULL_ORB_V1",
+        source_ip: str = "127.0.0.1",
+    ) -> None:
+        self._broker = broker
+        self._risk = risk_firewall
+        self._limiter = rate_limiter
+        self._redis = redis_store
+        self._tsdb = tsdb_writer
+        self._clock = clock
+        self._exec_cfg = exec_config or ExecutionConfig()
+        self._profiler = profiler or MicrosecondProfiler()
+        self._algo_tag = algo_tag
+        self._source_ip = source_ip
+
+        self._orders: dict[str, OrderState] = {}
+        self._by_broker_id: dict[str, str] = {}
+        self._on_fill: FillCallback | None = None
+        self._lock = asyncio.Lock()
+
+    def set_source_ip(self, ip: str) -> None:
+        self._source_ip = ip
+
+    def set_fill_callback(self, cb: FillCallback) -> None:
+        self._on_fill = cb
+
+    def get_order(self, client_order_id: str) -> OrderState | None:
+        return self._orders.get(client_order_id)
+
+    def all_orders(self) -> list[OrderState]:
+        return list(self._orders.values())
+
+    def active_orders(self) -> list[OrderState]:
+        return [o for o in self._orders.values() if o.status.is_active()]
+
+    def slice_for_freeze_qty(
+        self,
+        total_qty: int,
+        freeze_qty: int,
+        lot_size: int,
+    ) -> list[int]:
+        if total_qty <= 0:
+            return []
+        lot = max(1, lot_size)
+        max_slice = max(lot, (freeze_qty // lot) * lot)
+        if total_qty <= max_slice:
+            return [total_qty]
+
+        num_slices = math.ceil(total_qty / max_slice)
+        slices: list[int] = []
+        remaining = total_qty
+        for _ in range(num_slices):
+            qty = min(remaining, max_slice)
+            qty = (qty // lot) * lot
+            if qty > 0:
+                slices.append(qty)
+                remaining -= qty
+        if remaining > 0:
+            slices.append(remaining)
+        return slices
+
+    async def transition(
+        self,
+        order: OrderState,
+        new_status: OrderStatus,
+        *,
+        broker_order_id: str | None = None,
+        filled_qty: int | None = None,
+        avg_fill_price: float | None = None,
+        reason: str = "",
+        risk_snapshot: dict[str, object] | None = None,
+    ) -> OrderState:
+        if new_status != order.status and new_status not in VALID_TRANSITIONS[order.status]:
+            raise IllegalStateTransitionError(
+                f"Illegal FSM transition for {order.client_order_id}: "
+                f"{order.status.value} -> {new_status.value}"
+            )
+
+        now_ns = self._clock.now_ns()
+        order.status = new_status
+        order.last_update_ns = now_ns
+
+        if broker_order_id:
+            order.broker_order_id = broker_order_id
+            self._by_broker_id[broker_order_id] = order.client_order_id
+
+        if filled_qty is not None:
+            order.filled_qty = max(order.filled_qty, filled_qty)
+            order.pending_qty = max(0, order.request.quantity - order.filled_qty)
+        if avg_fill_price is not None and avg_fill_price > 0:
+            order.avg_fill_price = avg_fill_price
+        if reason:
+            order.rejection_reason = reason
+
+        if new_status == OrderStatus.SUBMITTED:
+            order.submitted_ts_ns = now_ns
+        elif new_status == OrderStatus.OPEN:
+            order.ack_ts_ns = now_ns
+        elif new_status == OrderStatus.FILLED:
+            order.filled_ts_ns = now_ns
+            order.filled_qty = order.request.quantity
+            order.pending_qty = 0
+
+        await self._redis.set_order(order)
+        self._tsdb.enqueue_order_audit(
+            order=order,
+            algo_tag=self._algo_tag,
+            source_ip=self._source_ip,
+            risk_snapshot=risk_snapshot,
+        )
+        return order
+
+    async def apply_broker_update(
+        self,
+        client_order_id_or_broker_id: str,
+        new_status: OrderStatus,
+        *,
+        filled_qty: int | None = None,
+        avg_fill_price: float | None = None,
+        reason: str = "",
+    ) -> OrderState | None:
+        async with self._lock:
+            cid = self._by_broker_id.get(
+                client_order_id_or_broker_id, client_order_id_or_broker_id
+            )
+            order = self._orders.get(cid)
+            if order is None or order.status.is_terminal():
+                return order
+
+            prev_status = order.status
+            await self.transition(
+                order,
+                new_status,
+                filled_qty=filled_qty,
+                avg_fill_price=avg_fill_price,
+                reason=reason,
+            )
+
+        if (
+            order.status == OrderStatus.FILLED
+            and prev_status != OrderStatus.FILLED
+            and self._on_fill is not None
+        ):
+            await self._on_fill(order)
+        return order
+
+    async def execute_signal(
+        self,
+        signal: Signal,
+        instrument: Instrument,
+        latest_tick: Tick | None,
+        open_positions: dict[str, Any],  # type: ignore[name-defined]
+        product: ProductType = ProductType.MIS,
+        available_margin: float | None = None,
+    ) -> list[OrderState]:
+        """Full hot-path: RiskFirewall -> Freeze-Qty Slicer -> 8 OPS Limiter -> Broker."""
+        t0 = self._profiler.start()
+        decision: RiskDecision = await self._risk.evaluate(
+            signal=signal,
+            instrument=instrument,
+            latest_tick=latest_tick,
+            open_positions=open_positions,
+            available_margin=available_margin,
+        )
+        self._profiler.stop("risk_check_us", t0)
+
+        if not decision.approved:
+            rejected_req = OrderRequest(
+                client_order_id=f"coid_{uuid.uuid4().hex[:12]}",
+                strategy_id=signal.strategy_id,
+                symbol=instrument.trading_symbol,
+                token=instrument.token,
+                exchange=instrument.exchange,
+                side=signal.side,
+                product=product,
+                order_type=OrderType.LIMIT,
+                validity=Validity.DAY,
+                quantity=signal.requested_qty,
+                price=decision.limit_price,
+                tag=signal.signal_id[:20],
+                created_ts_ns=self._clock.now_ns(),
+                mpp_reference_ltp=decision.mpp_ref_ltp,
+            )
+            state = OrderState(
+                client_order_id=rejected_req.client_order_id,
+                request=rejected_req,
+            )
+            self._orders[state.client_order_id] = state
+            await self.transition(
+                state,
+                OrderStatus.RISK_REJECTED,
+                reason=decision.reason,
+                risk_snapshot=decision.risk_snapshot,
+            )
+            logger.warning(
+                "order_risk_rejected",
+                symbol=instrument.trading_symbol,
+                reason=decision.reason,
+            )
+            return [state]
+
+        slices = self.slice_for_freeze_qty(
+            total_qty=decision.approved_qty,
+            freeze_qty=instrument.freeze_qty,
+            lot_size=instrument.lot_size,
+        )
+        parent_id = f"par_{uuid.uuid4().hex[:10]}" if len(slices) > 1 else None
+        results: list[OrderState] = []
+
+        for idx, slice_qty in enumerate(slices, start=1):
+            t_ord = self._profiler.start()
+            coid = f"coid_{uuid.uuid4().hex[:12]}"
+            is_exit = signal.action in {SignalAction.EXIT_LONG, SignalAction.EXIT_SHORT}
+            order_tag = (
+                signal.reason[:24]
+                if (is_exit and signal.reason)
+                else signal.strategy_id[:16]
+            )
+            req = OrderRequest(
+                client_order_id=coid,
+                parent_order_id=parent_id,
+                strategy_id=signal.strategy_id,
+                symbol=instrument.trading_symbol,
+                token=instrument.token,
+                exchange=instrument.exchange,
+                side=signal.side,
+                product=product,
+                order_type=OrderType.LIMIT,  # SEBI MPP: Always marketable LIMIT, never MKT
+                validity=Validity.DAY,
+                quantity=slice_qty,
+                price=decision.limit_price,
+                tag=order_tag,
+                created_ts_ns=self._clock.now_ns(),
+                slice_index=idx,
+                total_slices=len(slices),
+                mpp_reference_ltp=decision.mpp_ref_ltp,
+            )
+            order = OrderState(client_order_id=coid, request=req)
+            self._orders[coid] = order
+            await self.transition(
+                order, OrderStatus.RISK_APPROVED, risk_snapshot=decision.risk_snapshot
+            )
+
+            acquired = await self._limiter.acquire(tokens=1.0, timeout_sec=5.0)
+            if not acquired:
+                await self.transition(order, OrderStatus.RATE_LIMITED)
+                await self.transition(
+                    order,
+                    OrderStatus.REJECTED,
+                    reason="SEBI_8OPS_RATE_LIMIT_TIMEOUT",
+                )
+                results.append(order)
+                continue
+
+            await self.transition(order, OrderStatus.SUBMITTED)
+            try:
+                resp = await self._broker.place_order(req)
+                self._profiler.stop("order_dispatch_us", t_ord)
+
+                broker_id = str(
+                    resp.get("nOrdNo")
+                    or resp.get("order_id")
+                    or resp.get("broker_order_id")
+                    or f"brk_{uuid.uuid4().hex[:8]}"
+                )
+                status_str = str(resp.get("stat") or resp.get("status") or "Ok").lower()
+
+                if status_str in {"not_ok", "error", "rejected"}:
+                    await self.transition(
+                        order,
+                        OrderStatus.REJECTED,
+                        broker_order_id=broker_id,
+                        reason=str(resp.get("errMsg") or resp.get("message") or "broker_error"),
+                    )
+                elif resp.get("instant_fill"):
+                    fill_px = float(resp.get("avg_fill_price") or req.price)
+                    await self.transition(
+                        order,
+                        OrderStatus.FILLED,
+                        broker_order_id=broker_id,
+                        filled_qty=req.quantity,
+                        avg_fill_price=fill_px,
+                    )
+                    if self._on_fill is not None:
+                        await self._on_fill(order)
+                else:
+                    await self.transition(
+                        order, OrderStatus.OPEN, broker_order_id=broker_id
+                    )
+            except Exception as exc:
+                await self.transition(
+                    order, OrderStatus.REJECTED, reason=f"dispatch_exception:{exc}"
+                )
+                logger.error("order_dispatch_failed", coid=coid, error=str(exc))
+
+            results.append(order)
+            if idx < len(slices):
+                await asyncio.sleep(self._exec_cfg.iceberg_slice_delay_ms / 1000.0)
+
+        return results
+
+    async def cancel_all_open_orders(self) -> int:
+        cancelled = 0
+        for order in self.active_orders():
+            if not order.broker_order_id:
+                continue
+            try:
+                await self._limiter.acquire(tokens=1.0, timeout_sec=2.0)
+                await self.transition(order, OrderStatus.CANCEL_PENDING)
+                await self._broker.cancel_order(order.broker_order_id)
+                await self.transition(order, OrderStatus.CANCELLED)
+                cancelled += 1
+            except Exception as exc:
+                logger.error(
+                    "cancel_order_failed",
+                    coid=order.client_order_id,
+                    error=str(exc),
+                )
+        return cancelled
