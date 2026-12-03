@@ -7,7 +7,11 @@ import uuid
 import numpy as np
 
 from backend.core.clock import IST, MarketClock
-from backend.core.config import MeanReversionStrategyConfig, ORBStrategyConfig
+from backend.core.config import (
+    MeanReversionStrategyConfig,
+    ORBStrategyConfig,
+    VWAPPullbackStrategyConfig,
+)
 from backend.core.models import (
     Bar,
     Exchange,
@@ -359,6 +363,158 @@ class VWAP_MeanReversion(BaseStrategy):
                 regime=regime_snap.regime,
                 confidence=0.72,
                 reason=f"VWAP_MR_SHORT z={cur_z:.2f} RSI={cur_rsi:.1f}",
+                ts_ns=bar.open_ts_ns,
+            )
+
+        return None
+
+
+class VWAP_Pullback(BaseStrategy):
+    """Trend-aligned pullback to rising/falling VWAP on 1-minute bars."""
+
+    strategy_id = "vwap_pullback"
+
+    def __init__(self, config: VWAPPullbackStrategyConfig | None = None) -> None:
+        cfg = config or VWAPPullbackStrategyConfig()
+        super().__init__(enabled=cfg.enabled)
+        self.cfg = cfg
+
+    def on_bar(
+        self,
+        bar: Bar,
+        bars_mgr: MultiTimeframeBarManager,
+        regime_detector: RegimeDetector,
+        clock: MarketClock,
+        has_open_position: bool,
+        exchange: Exchange,
+    ) -> Signal | None:
+        if not self.enabled or has_open_position:
+            return None
+        if bar.symbol in self.cfg.blocked_symbols:
+            return None
+        if bar.timeframe_sec != self.cfg.timeframe_sec:
+            return None
+        if not clock.can_open_new_positions(bar.open_ts_ns):
+            return None
+
+        buf = bars_mgr.get_buffer(bar.symbol, self.cfg.timeframe_sec)
+        min_bars = max(30, self.cfg.ema_slow + 5, self.cfg.vwap_slope_bars + 5)
+        if buf is None or len(buf) < min_bars:
+            return None
+
+        arrays = buf.to_arrays()
+        high = arrays["high"]
+        low = arrays["low"]
+        close = arrays["close"]
+        volume = arrays["volume"]
+        bar_idx = close.shape[0] - 1
+
+        last_idx = self._last_signal_bar_idx.get(bar.symbol, -10_000)
+        if (bar_idx - last_idx) < self.cfg.cooldown_bars:
+            return None
+
+        regime_snap = regime_detector.classify(high, low, close, volume)
+        if regime_snap.adx < self.cfg.min_adx_trend:
+            return None
+
+        vwap, _, _, _, _, _ = vwap_series_with_bands(high, low, close, volume)
+        ema_fast = ema_series(close, self.cfg.ema_fast)
+        ema_slow = ema_series(close, self.cfg.ema_slow)
+        atr_arr = atr_wilder(high, low, close, self.cfg.atr_period)
+        adx_arr, pdi_arr, mdi_arr = adx_di(high, low, close, self.cfg.adx_period)
+
+        cur_close = float(close[-1])
+        prev_close = float(close[-2])
+        cur_low = float(low[-1])
+        cur_high = float(high[-1])
+        cur_vwap = float(vwap[-1])
+        slope_ref_vwap = float(vwap[-1 - self.cfg.vwap_slope_bars])
+        cur_atr = float(atr_arr[-1])
+        cur_adx = float(adx_arr[-1]) if not np.isnan(adx_arr[-1]) else 0.0
+        cur_pdi = float(pdi_arr[-1]) if not np.isnan(pdi_arr[-1]) else 0.0
+        cur_mdi = float(mdi_arr[-1]) if not np.isnan(mdi_arr[-1]) else 0.0
+
+        if (
+            cur_vwap <= 0
+            or np.isnan(cur_atr)
+            or cur_atr <= 0
+            or np.isnan(ema_fast[-1])
+            or np.isnan(ema_slow[-1])
+            or cur_adx < self.cfg.min_adx_trend
+        ):
+            return None
+
+        avg_vol = float(np.mean(volume[-21:-1])) if volume.shape[0] >= 21 else float(np.mean(volume[:-1]))
+        if avg_vol > 0 and float(volume[-1]) < avg_vol * self.cfg.min_rel_volume:
+            return None
+
+        band = self.cfg.vwap_pullback_band_pct / 100.0
+        vwap_rising = cur_vwap > slope_ref_vwap
+        vwap_falling = cur_vwap < slope_ref_vwap
+
+        # Bullish VWAP Pullback: rising VWAP + uptrend + dipped into VWAP band + bullish close above VWAP
+        if (
+            cur_pdi > cur_mdi
+            and vwap_rising
+            and ema_fast[-1] > ema_slow[-1]
+            and (cur_low <= cur_vwap * (1.0 + band) or float(low[-2]) <= cur_vwap * (1.0 + band))
+            and cur_low >= cur_vwap * (1.0 - band * 2.0)
+            and cur_close > cur_vwap
+            and cur_close > bar.open
+            and cur_close > prev_close
+        ):
+            stop_loss = min(cur_low - 0.5 * cur_atr, cur_close - self.cfg.stop_atr_mult * cur_atr)
+            risk_dist = max(cur_close - stop_loss, 0.5 * cur_atr)
+            target = cur_close + self.cfg.target_r_mult * risk_dist
+            self._last_signal_bar_idx[bar.symbol] = bar_idx
+            return Signal(
+                signal_id=f"sig_{uuid.uuid4().hex[:12]}",
+                strategy_id=self.strategy_id,
+                symbol=bar.symbol,
+                token=bar.token,
+                exchange=exchange,
+                action=SignalAction.ENTER_LONG,
+                side=Side.BUY,
+                reference_price=cur_close,
+                stop_loss=round(stop_loss, 2),
+                target=round(target, 2),
+                atr=cur_atr,
+                regime=RegimeType.TRENDING_UP,
+                confidence=min(0.92, 0.62 + (cur_adx - self.cfg.min_adx_trend) / 40.0),
+                reason=f"VWAP_PB_LONG px={cur_close:.2f}>VWAP={cur_vwap:.2f} ADX={cur_adx:.1f}",
+                ts_ns=bar.open_ts_ns,
+            )
+
+        # Bearish VWAP Pullback: falling VWAP + downtrend + bounced into VWAP band + bearish close below VWAP
+        if (
+            cur_mdi > cur_pdi
+            and vwap_falling
+            and ema_fast[-1] < ema_slow[-1]
+            and (cur_high >= cur_vwap * (1.0 - band) or float(high[-2]) >= cur_vwap * (1.0 - band))
+            and cur_high <= cur_vwap * (1.0 + band * 2.0)
+            and cur_close < cur_vwap
+            and cur_close < bar.open
+            and cur_close < prev_close
+        ):
+            stop_loss = max(cur_high + 0.5 * cur_atr, cur_close + self.cfg.stop_atr_mult * cur_atr)
+            risk_dist = max(stop_loss - cur_close, 0.5 * cur_atr)
+            target = cur_close - self.cfg.target_r_mult * risk_dist
+            self._last_signal_bar_idx[bar.symbol] = bar_idx
+            return Signal(
+                signal_id=f"sig_{uuid.uuid4().hex[:12]}",
+                strategy_id=self.strategy_id,
+                symbol=bar.symbol,
+                token=bar.token,
+                exchange=exchange,
+                action=SignalAction.ENTER_SHORT,
+                side=Side.SELL,
+                reference_price=cur_close,
+                stop_loss=round(stop_loss, 2),
+                target=round(target, 2),
+                atr=cur_atr,
+                regime=RegimeType.TRENDING_DOWN,
+                confidence=min(0.92, 0.62 + (cur_adx - self.cfg.min_adx_trend) / 40.0),
+                reason=f"VWAP_PB_SHORT px={cur_close:.2f}<VWAP={cur_vwap:.2f} ADX={cur_adx:.1f}",
                 ts_ns=bar.open_ts_ns,
             )
 

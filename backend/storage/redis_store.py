@@ -88,6 +88,7 @@ class RedisStore:
         self._mem_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
         self._mem_tb_tokens: float | None = None
         self._mem_tb_last_us: int = 0
+        self._mem_idempotency: dict[str, tuple[str, float]] = {}
 
     @property
     def is_redis_connected(self) -> bool:
@@ -409,3 +410,28 @@ class RedisStore:
             return True, 0.0
         wait_sec = (requested - self._mem_tb_tokens) / refill_rate
         return False, wait_sec
+
+    # ------------------------------------------------------------------
+    # Idempotent Order Claim (Prevents duplicate retries)
+    # ------------------------------------------------------------------
+    async def claim_idempotency_key(
+        self,
+        key: str,
+        order_id: str,
+        ttl_sec: int = 86400,
+    ) -> str | None:
+        """Atomically claim an idempotency key. Returns None if claimed, else prior order_id."""
+        redis_key = f"algo:idem:{key}"
+        if self._connected and self._client is not None:
+            claimed = await self._client.set(redis_key, order_id, ex=ttl_sec, nx=True)
+            if claimed:
+                return None
+            existing = await self._client.get(redis_key)
+            return existing.decode() if isinstance(existing, bytes) else (existing or order_id)
+
+        now = time.monotonic()
+        prior = self._mem_idempotency.get(key)
+        if prior is not None and prior[1] > now:
+            return prior[0]
+        self._mem_idempotency[key] = (order_id, now + ttl_sec)
+        return None

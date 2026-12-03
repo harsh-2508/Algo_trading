@@ -5,8 +5,9 @@ import unittest
 
 import numpy as np
 
-from backend.core.clock import IST
-from backend.core.models import Exchange, Tick
+from backend.core.clock import IST, MarketClock
+from backend.core.config import RegimeDetectorConfig, ScheduleConfig, VWAPPullbackStrategyConfig
+from backend.core.models import Bar, Exchange, SignalAction, Tick
 from backend.engine.indicators import (
     adx_di,
     atr_step,
@@ -19,7 +20,9 @@ from backend.engine.indicators import (
     vwap_series_with_bands,
     vwap_step,
 )
+from backend.engine.regime import RegimeDetector
 from backend.engine.ring_buffer import MultiTimeframeBarManager, OHLCVRingBuffer
+from backend.engine.strategy import VWAP_Pullback
 
 
 class TestIndicatorsAndRingBuffer(unittest.TestCase):
@@ -129,6 +132,102 @@ class TestIndicatorsAndRingBuffer(unittest.TestCase):
         arr = buf.to_arrays()
         # Timestamps in wrapped ring buffer must remain strictly increasing
         self.assertTrue(np.all(np.diff(arr["timestamps_ns"]) > 0))
+
+    def test_vwap_pullback_strategy_signal_and_blocked_symbol(self) -> None:
+        clock = MarketClock(ScheduleConfig())
+        reg = RegimeDetector(RegimeDetectorConfig(adx_trend_threshold=18.0))
+        mgr = MultiTimeframeBarManager(capacity=128, timeframes=(60,))
+        strat = VWAP_Pullback(
+            VWAPPullbackStrategyConfig(
+                enabled=True,
+                timeframe_sec=60,
+                min_adx_trend=15.0,
+                vwap_pullback_band_pct=0.50,
+                blocked_symbols=["NEWSSTOCK"],
+            )
+        )
+        t0 = int(datetime(2026, 11, 20, 9, 15, 0, tzinfo=IST).timestamp() * 1_000_000_000)
+        buf = mgr._buffers.setdefault("SBIN", {}).setdefault(60, OHLCVRingBuffer(128))
+
+        # 34 bars steady uptrend so EMA9 > EMA21, ADX trending up, VWAP rising
+        for i in range(34):
+            px = 800.0 + i * 0.45
+            bar = Bar(
+                token="3045",
+                symbol="SBIN",
+                timeframe_sec=60,
+                open_ts_ns=t0 + i * 60 * 1_000_000_000,
+                open=px - 0.25,
+                high=px + 0.35,
+                low=px - 0.35,
+                close=px,
+                volume=1000,
+                vwap=px - 0.1,
+                tick_count=10,
+            )
+            buf.append_bar(bar)
+
+        # Gentle 3-bar pullback into rising VWAP zone (~809) keeping ADX trending up, then bounce bar
+        arr = buf.to_arrays()
+        vwap_arr, *_ = vwap_series_with_bands(arr["high"], arr["low"], arr["close"], arr["volume"])
+        cur_vwap = float(vwap_arr[-1])
+        cur_close = float(arr["close"][-1])
+        for k in range(3):
+            step_px = cur_close - (k + 1) * ((cur_close - cur_vwap * 1.001) / 3.0)
+            buf.append_bar(
+                Bar(
+                    token="3045",
+                    symbol="SBIN",
+                    timeframe_sec=60,
+                    open_ts_ns=t0 + (34 + k) * 60 * 1_000_000_000,
+                    open=step_px + 0.3,
+                    high=step_px + 0.5,
+                    low=step_px - 0.3,
+                    close=step_px,
+                    volume=900,
+                    vwap=cur_vwap,
+                    tick_count=10,
+                )
+            )
+
+        arr2 = buf.to_arrays()
+        vwap2, *_ = vwap_series_with_bands(arr2["high"], arr2["low"], arr2["close"], arr2["volume"])
+        v_now = float(vwap2[-1])
+        c_prev = float(arr2["close"][-1])
+        pullback_bar = Bar(
+            token="3045",
+            symbol="SBIN",
+            timeframe_sec=60,
+            open_ts_ns=t0 + 37 * 60 * 1_000_000_000,
+            open=c_prev,
+            high=c_prev + 1.8,
+            low=v_now * 1.001,
+            close=c_prev + 1.6,
+            volume=1500,
+            vwap=v_now + 0.2,
+            tick_count=15,
+        )
+        buf.append_bar(pullback_bar)
+        sig = strat.on_bar(pullback_bar, mgr, reg, clock, False, Exchange.NSE_CM)
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig.action, SignalAction.ENTER_LONG)
+
+        # Blocked news/results-day symbol must be skipped
+        blocked_bar = Bar(
+            token="9999",
+            symbol="NEWSSTOCK",
+            timeframe_sec=60,
+            open_ts_ns=pullback_bar.open_ts_ns,
+            open=pullback_bar.open,
+            high=pullback_bar.high,
+            low=pullback_bar.low,
+            close=pullback_bar.close,
+            volume=1500,
+            vwap=pullback_bar.vwap,
+            tick_count=15,
+        )
+        self.assertIsNone(strat.on_bar(blocked_bar, mgr, reg, clock, False, Exchange.NSE_CM))
 
 
 if __name__ == "__main__":

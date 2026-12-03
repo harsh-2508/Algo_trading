@@ -30,6 +30,22 @@ strategies:
     stop_atr_mult: 1.25
     cooldown_bars: 4
 
+  vwap_pullback:
+    enabled: true
+    timeframe_sec: 60 # 1-minute pullback execution bar
+    ema_fast: 9
+    ema_slow: 21
+    adx_period: 14
+    min_adx_trend: 18.0
+    vwap_pullback_band_pct: 0.25
+    vwap_slope_bars: 5
+    atr_period: 14
+    stop_atr_mult: 1.25
+    target_r_mult: 2.00
+    cooldown_bars: 5
+    min_rel_volume: 0.90
+    blocked_symbols: []
+
 regime_detector:
   adx_trend_threshold: 23.0
   adx_chop_floor: 14.0

@@ -17,6 +17,7 @@ class ChargeRates:
 
     brokerage_per_order: float = 20.0
     equity_intraday_brokerage_pct: float = 0.0003  # 0.03% capped at brokerage_per_order
+    flat_brokerage_mode: bool = False  # True => flat Rs 20/order even on small orders
 
     stt_equity_intraday_sell: float = 0.00025  # 0.025%
     stt_equity_delivery_both: float = 0.00100  # 0.10%
@@ -104,16 +105,20 @@ class IndianChargesCalculator:
 
         # 1. Brokerage
         if segment in {SegmentType.EQUITY_INTRADAY, SegmentType.EQUITY_DELIVERY}:
-            b_buy = (
-                min(r.brokerage_per_order, buy_to * r.equity_intraday_brokerage_pct)
-                if buy_to > 0
-                else 0.0
-            )
-            b_sell = (
-                min(r.brokerage_per_order, sell_to * r.equity_intraday_brokerage_pct)
-                if sell_to > 0
-                else 0.0
-            )
+            if segment == SegmentType.EQUITY_INTRADAY and r.flat_brokerage_mode:
+                b_buy = (buy_orders * r.brokerage_per_order) if buy_to > 0 else 0.0
+                b_sell = (sell_orders * r.brokerage_per_order) if sell_to > 0 else 0.0
+            else:
+                b_buy = (
+                    min(r.brokerage_per_order, buy_to * r.equity_intraday_brokerage_pct)
+                    if buy_to > 0
+                    else 0.0
+                )
+                b_sell = (
+                    min(r.brokerage_per_order, sell_to * r.equity_intraday_brokerage_pct)
+                    if sell_to > 0
+                    else 0.0
+                )
             if segment == SegmentType.EQUITY_DELIVERY and r.brokerage_per_order == 20.0:
                 # Standard discount delivery is 0; if brokerage_per_order overridden, keep consistent
                 b_buy = 0.0

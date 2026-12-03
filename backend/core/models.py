@@ -122,6 +122,8 @@ class Instrument:
     strike: float = 0.0
     option_type: str | None = None
     underlying: str = ""
+    lower_circuit: float = 0.0
+    upper_circuit: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +201,7 @@ class OrderRequest:
     slice_index: int = 1
     total_slices: int = 1
     mpp_reference_ltp: float = 0.0
+    idempotency_key: str = ""
 
 
 @dataclass(slots=True)

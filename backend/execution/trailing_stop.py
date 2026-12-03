@@ -9,6 +9,7 @@ from backend.core.config import ExecutionConfig
 from backend.core.logger import get_logger
 from backend.core.models import (
     Instrument,
+    OrderStatus,
     Position,
     RegimeType,
     Side,
@@ -46,6 +47,20 @@ class TrailingStopManager:
     def reset_daily(self) -> None:
         self._square_off_done_today = False
         self._exiting_symbols.clear()
+
+    async def arm_protective_stop(
+        self,
+        position: Position,
+        instrument: Instrument,
+    ) -> None:
+        """Place resting broker-side SL order immediately on position open."""
+        if not self._cfg.place_broker_sl_order or position.stop_loss <= 0:
+            return
+        await self._order_mgr.place_protective_sl_order(
+            position=position,
+            instrument=instrument,
+            mpp_calc=self._mpp,
+        )
 
     def start_square_off_scheduler(
         self,
@@ -157,6 +172,9 @@ class TrailingStopManager:
                     position.stop_loss = be_sl
                     position.breakeven_armed = True
                     position.trailing_active = True
+                    await self._order_mgr.modify_protective_sl_order(
+                        position, instrument, self._mpp
+                    )
                     logger.info(
                         "breakeven_1r_armed",
                         symbol=position.symbol,
@@ -173,12 +191,18 @@ class TrailingStopManager:
                 )
                 if candidate > position.stop_loss:
                     position.stop_loss = candidate
+                    await self._order_mgr.modify_protective_sl_order(
+                        position, instrument, self._mpp
+                    )
             else:
                 candidate = self._mpp.round_to_tick(
                     tick.ltp + trail_dist, tick_size=tick_size, mode="ceil"
                 )
                 if position.stop_loss == 0 or candidate < position.stop_loss:
                     position.stop_loss = candidate
+                    await self._order_mgr.modify_protective_sl_order(
+                        position, instrument, self._mpp
+                    )
 
         return None
 
@@ -192,6 +216,18 @@ class TrailingStopManager:
     ) -> None:
         self._exiting_symbols.add(position.symbol)
         try:
+            # Cancel resting broker-side SL first so exit never double-fills
+            if position.sl_order_id:
+                sl_order = self._order_mgr.get_order(position.sl_order_id)
+                if sl_order is not None and sl_order.status == OrderStatus.FILLED:
+                    return
+                cancelled = await self._order_mgr.cancel_order(position.sl_order_id)
+                if not cancelled:
+                    sl_after = self._order_mgr.get_order(position.sl_order_id)
+                    if sl_after is not None and sl_after.status == OrderStatus.FILLED:
+                        return
+                position.sl_order_id = None
+
             exit_side = position.side.opposite()
             action = (
                 SignalAction.EXIT_LONG

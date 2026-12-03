@@ -6,13 +6,19 @@ from typing import Any
 
 import numpy as np
 
-from backend.backtest.charges import ChargeBreakdown, IndianChargesCalculator, SegmentType
+from backend.backtest.charges import (
+    ChargeBreakdown,
+    ChargeRates,
+    IndianChargesCalculator,
+    SegmentType,
+)
 from backend.backtest.paper_broker import PaperBroker
 from backend.core.clock import MarketClock
 from backend.core.config import AppSettings
 from backend.core.models import (
     Instrument,
     OrderState,
+    OrderStatus,
     Position,
     ProductType,
     Side,
@@ -20,7 +26,12 @@ from backend.core.models import (
 )
 from backend.engine.regime import RegimeDetector
 from backend.engine.ring_buffer import MultiTimeframeBarManager
-from backend.engine.strategy import BaseStrategy, ORB_VWAP_Momentum, VWAP_MeanReversion
+from backend.engine.strategy import (
+    BaseStrategy,
+    ORB_VWAP_Momentum,
+    VWAP_MeanReversion,
+    VWAP_Pullback,
+)
 from backend.execution.order_manager import OrderManager
 from backend.execution.trailing_stop import TrailingStopManager
 from backend.risk.firewall import RiskFirewall
@@ -43,6 +54,7 @@ class BacktestTrade:
     charges: ChargeBreakdown
     net_pnl: float
     reason: str
+    r_multiple: float = 0.0
 
 
 @dataclass(slots=True)
@@ -60,6 +72,12 @@ class BacktestReport:
     max_drawdown_pct: float
     sharpe_ratio: float
     profit_factor: float
+    expectancy_inr: float = 0.0
+    expectancy_r: float = 0.0
+    avg_win_inr: float = 0.0
+    avg_loss_inr: float = 0.0
+    payoff_ratio: float = 0.0
+    risk_rejected_count: int = 0
     trades: list[BacktestTrade] = field(default_factory=list)
     equity_curve: list[dict[str, Any]] = field(default_factory=list)
 
@@ -72,13 +90,14 @@ class BacktestEngine:
         settings: AppSettings,
         strategies: list[BaseStrategy] | None = None,
         segment: SegmentType = SegmentType.EQUITY_INTRADAY,
+        charge_rates: ChargeRates | None = None,
     ) -> None:
         self._settings = settings
         self._segment = segment
         self._clock = MarketClock(settings.schedule)
         self._redis = RedisStore()
         self._tsdb = TSDBWriter(dsn=settings.timescale_dsn)
-        self._charges = IndianChargesCalculator()
+        self._charges = IndianChargesCalculator(rates=charge_rates)
 
         self._bars_mgr = MultiTimeframeBarManager(
             capacity=settings.storage.ring_buffer_capacity
@@ -87,6 +106,7 @@ class BacktestEngine:
         self._strategies: list[BaseStrategy] = strategies or [
             ORB_VWAP_Momentum(settings.strategies.orb_vwap_momentum),
             VWAP_MeanReversion(settings.strategies.vwap_mean_reversion),
+            VWAP_Pullback(settings.strategies.vwap_pullback),
         ]
 
         self._paper_broker = PaperBroker(
@@ -133,6 +153,23 @@ class BacktestEngine:
         self._daily_realized_net_pnl = 0.0
 
         self._order_mgr.set_fill_callback(self._on_order_filled)
+        self._paper_broker.set_order_fill_callback(self._on_paper_resting_fill)
+        self._risk.set_flatten_callback(
+            lambda reason: self._trailing.flatten_all_positions(
+                self._positions, self._instruments, self._latest_ticks, reason
+            )
+        )
+
+    async def _on_paper_resting_fill(self, ord_rec: dict[str, Any]) -> None:
+        boid = str(ord_rec.get("nOrdNo") or "")
+        if not boid:
+            return
+        await self._order_mgr.apply_broker_update(
+            boid,
+            OrderStatus.FILLED,
+            filled_qty=int(ord_rec.get("fldQty") or ord_rec.get("qty") or 0),
+            avg_fill_price=float(ord_rec.get("avgPrc") or ord_rec.get("prc") or 0.0),
+        )
 
     async def _on_order_filled(self, order: OrderState) -> None:
         req = order.request
@@ -143,7 +180,7 @@ class BacktestEngine:
         if pos is None or pos.quantity == 0:
             sl, tgt, atr, reason = self._pending_meta.pop(sym, (0.0, 0.0, 0.0, ""))
             risk_r = abs(fill_px - sl) if sl > 0 else 0.0
-            self._positions[sym] = Position(
+            new_pos = Position(
                 symbol=sym,
                 token=req.token,
                 exchange=req.exchange,
@@ -160,6 +197,10 @@ class BacktestEngine:
                 opened_ts_ns=order.filled_ts_ns,
                 updated_ts_ns=order.filled_ts_ns,
             )
+            self._positions[sym] = new_pos
+            inst = self._instruments.get(sym)
+            if inst is not None:
+                await self._trailing.arm_protective_stop(new_pos, inst)
             return
 
         # Closing existing position
@@ -179,6 +220,10 @@ class BacktestEngine:
             self._realized_net_pnl += net
             self._daily_realized_net_pnl += net
             self._risk.update_realized_pnl(self._daily_realized_net_pnl)
+            self._risk.record_trade_result(net, order.filled_ts_ns)
+
+            init_risk_inr = pos.initial_risk_r * closed_qty
+            r_mult = round(net / init_risk_inr, 3) if init_risk_inr > 0 else 0.0
 
             self._trades.append(
                 BacktestTrade(
@@ -194,10 +239,13 @@ class BacktestEngine:
                     charges=cb,
                     net_pnl=net,
                     reason=req.tag or "EXIT",
+                    r_multiple=r_mult,
                 )
             )
             pos.quantity -= closed_qty
             if pos.quantity <= 0:
+                if pos.sl_order_id and pos.sl_order_id != order.client_order_id:
+                    await self._order_mgr.cancel_order(pos.sl_order_id)
                 self._positions.pop(sym, None)
 
     async def run(
@@ -275,7 +323,8 @@ class BacktestEngine:
                 self._bars_mgr.reset_daily()
                 self._trailing.reset_daily()
                 self._daily_realized_net_pnl = 0.0
-                self._risk.update_realized_pnl(0.0)
+                self._risk.reset_daily()
+                await self._risk.reset_kill_switch()
                 for s in self._strategies:
                     s.reset_daily()
             self._clock.set_simulated_ns(tick.recv_ts_ns)
@@ -310,6 +359,16 @@ class BacktestEngine:
         gross_win = sum(t.net_pnl for t in wins)
         gross_loss = abs(sum(t.net_pnl for t in losses))
         profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+        avg_win = (gross_win / len(wins)) if wins else 0.0
+        avg_loss = (-gross_loss / len(losses)) if losses else 0.0
+        payoff_ratio = (avg_win / abs(avg_loss)) if avg_loss < 0 else (99.0 if avg_win > 0 else 0.0)
+        expectancy_inr = (net / len(self._trades)) if self._trades else 0.0
+        expectancy_r = (
+            float(np.mean([t.r_multiple for t in self._trades])) if self._trades else 0.0
+        )
+        risk_rejected_cnt = sum(
+            1 for o in self._order_mgr.all_orders() if o.status == OrderStatus.RISK_REJECTED
+        )
 
         max_dd = 0.0
         max_dd_pct = 0.0
@@ -344,6 +403,12 @@ class BacktestEngine:
             max_drawdown_pct=round(max_dd_pct, 2),
             sharpe_ratio=sharpe,
             profit_factor=round(profit_factor, 2),
+            expectancy_inr=round(expectancy_inr, 2),
+            expectancy_r=round(expectancy_r, 3),
+            avg_win_inr=round(avg_win, 2),
+            avg_loss_inr=round(avg_loss, 2),
+            payoff_ratio=round(payoff_ratio, 2),
+            risk_rejected_count=risk_rejected_cnt,
             trades=self._trades,
             equity_curve=self._equity_curve,
         )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from backend.backtest.charges import IndianChargesCalculator, SegmentType
+from backend.backtest.charges import ChargeRates, IndianChargesCalculator, SegmentType
 
 
 class TestIndianStatutoryCharges(unittest.TestCase):
@@ -50,6 +50,17 @@ class TestIndianStatutoryCharges(unittest.TestCase):
         self.assertEqual(cb.stt, 362.0)
         self.assertEqual(cb.stamp_duty, 36.0)  # round(1,800,000 * 0.00002)
         self.assertEqual(cb.brokerage, 40.0)
+
+    def test_flat_brokerage_mode_small_account(self) -> None:
+        flat_calc = IndianChargesCalculator(ChargeRates(flat_brokerage_mode=True))
+        cb = flat_calc.calculate(
+            segment=SegmentType.EQUITY_INTRADAY,
+            quantity=10,
+            buy_price=1000.0,
+            sell_price=1005.0,
+        )
+        self.assertEqual(cb.brokerage, 40.0)  # Flat Rs 20 buy + Rs 20 sell on Rs 10k position
+        self.assertGreater(cb.total_charges, 48.0)  # ~0.5% drag on Rs 10,000 notional
 
 
 if __name__ == "__main__":

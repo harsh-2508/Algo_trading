@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 import uuid
 
@@ -36,13 +37,20 @@ class PaperBroker(BrokerInterface):
         self._expected_ip = expected_ip
 
         self._on_tick: TickCallback | None = None
+        self._on_order_fill: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._subscribed: dict[str, Instrument] = {}
+        self._symbol_to_trading: dict[str, str] = {}
         self._latest_ticks: dict[str, Tick] = {}
         self._orders: dict[str, dict[str, Any]] = {}
         self._trades: list[dict[str, Any]] = []
         # symbol -> {net_qty, avg_price, buy_qty, sell_qty, exchange}
         self._positions: dict[str, dict[str, Any]] = {}
         self._order_seq = 0
+
+    def set_order_fill_callback(
+        self, cb: Callable[[dict[str, Any]], Awaitable[None]] | None
+    ) -> None:
+        self._on_order_fill = cb
 
     async def verify_egress_ip(self) -> str:
         return self._expected_ip
@@ -60,6 +68,8 @@ class PaperBroker(BrokerInterface):
     async def subscribe_ticks(self, instruments: list[Instrument]) -> None:
         for inst in instruments:
             self._subscribed[f"{inst.exchange.value}:{inst.token}"] = inst
+            self._symbol_to_trading[inst.symbol] = inst.trading_symbol
+            self._symbol_to_trading[inst.trading_symbol] = inst.trading_symbol
 
     async def unsubscribe_ticks(self, instruments: list[Instrument]) -> None:
         for inst in instruments:
@@ -68,22 +78,41 @@ class PaperBroker(BrokerInterface):
     async def ingest_tick(self, tick: Tick) -> None:
         """Feed live or historical replay tick into PaperBroker & downstream engine."""
         self._latest_ticks[tick.symbol] = tick
+        trd_sym = self._symbol_to_trading.get(tick.symbol)
+        if trd_sym:
+            self._latest_ticks[trd_sym] = tick
         await self._match_open_orders(tick)
         if self._on_tick is not None:
             await self._on_tick(tick)
 
     async def _match_open_orders(self, tick: Tick) -> None:
+        trd_sym = self._symbol_to_trading.get(tick.symbol, tick.symbol)
         for oid, ord_rec in list(self._orders.items()):
-            if ord_rec["ordSt"] != "open" or ord_rec["trdSym"] != tick.symbol:
+            if ord_rec["ordSt"] != "open":
+                continue
+            if ord_rec["trdSym"] not in {tick.symbol, trd_sym}:
                 continue
             side = ord_rec["trnsTp"]
             limit_px = float(ord_rec["prc"])
-            can_fill = (side == "B" and tick.ltp <= limit_px) or (
-                side == "S" and tick.ltp >= limit_px
-            )
+            ord_tp = ord_rec.get("ordTp", OrderType.LIMIT.value)
+            trg_px = float(ord_rec.get("trgPrc") or 0.0)
+
+            can_fill = False
+            if ord_tp == OrderType.SL.value and trg_px > 0:
+                if side == "S" and tick.ltp <= trg_px and tick.ltp >= limit_px:
+                    can_fill = True
+                elif side == "B" and tick.ltp >= trg_px and tick.ltp <= limit_px:
+                    can_fill = True
+            else:
+                can_fill = (side == "B" and tick.ltp <= limit_px) or (
+                    side == "S" and tick.ltp >= limit_px
+                )
+
             if can_fill:
                 fill_px = self._apply_slippage(tick.ltp, Side.BUY if side == "B" else Side.SELL)
                 self._fill_order(ord_rec, fill_px)
+                if self._on_order_fill is not None:
+                    await self._on_order_fill(ord_rec)
 
     def _apply_slippage(self, ref_px: float, side: Side) -> float:
         slip = ref_px * (self._slippage_bps / 10_000.0)

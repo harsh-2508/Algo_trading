@@ -44,13 +44,21 @@ broker:
   default_product: MIS
 
 risk:
-  total_capital_inr: 500000.0
+  total_capital_inr: 10000.0
+  enforce_notional_ledger: true
+  max_deployed_notional_inr: 10000.0
+  risk_per_trade_inr: 75.0
   risk_per_trade_pct: 0.75
   max_daily_drawdown_pct: 2.50
-  max_daily_loss_inr: 12500.0
-  max_open_positions: 5
-  max_position_notional_inr: 250000.0
-  max_portfolio_exposure_inr: 1000000.0
+  max_daily_loss_inr: 250.0
+  max_open_positions: 2
+  max_position_notional_inr: 10000.0
+  max_portfolio_exposure_inr: 10000.0
+  max_trades_per_day: 6
+  max_consecutive_losses: 2
+  consecutive_loss_cooldown_sec: 2700
+  circuit_band_buffer_pct: 1.0
+  allow_options_trading: false
   max_orders_per_second: 8.0
   mpp_buffer_pct: 0.20
   max_spread_bps: 25.0
@@ -65,6 +73,8 @@ execution:
   breakeven_trigger_r: 1.0
   breakeven_buffer_pct: 0.05
   trailing_atr_multiplier: 1.5
+  place_broker_sl_order: true
+  sl_limit_slippage_pct: 0.25
 
 storage:
   ring_buffer_capacity: 512

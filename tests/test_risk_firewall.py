@@ -187,6 +187,124 @@ class TestRiskFirewallAndCompliance(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_next)
         self.assertGreaterEqual(time.monotonic() - t0, 0.08)
 
+    async def test_10k_notional_ledger_ignores_mis_margin(self) -> None:
+        small_cfg = RiskConfig(
+            total_capital_inr=10_000.0,
+            enforce_notional_ledger=True,
+            max_deployed_notional_inr=10_000.0,
+            risk_per_trade_inr=75.0,
+            max_daily_loss_inr=250.0,
+            max_open_positions=2,
+            max_position_notional_inr=10_000.0,
+            max_portfolio_exposure_inr=10_000.0,
+        )
+        fw = RiskFirewall(small_cfg, self.clock, self.redis, self.mpp)
+        sbin = Instrument(
+            exchange=Exchange.NSE_CM,
+            token="3045",
+            symbol="SBIN",
+            trading_symbol="SBIN-EQ",
+            lower_circuit=740.0,
+            upper_circuit=910.0,
+        )
+        tick = Tick(
+            token="3045",
+            symbol="SBIN",
+            exchange=Exchange.NSE_CM,
+            ltp=800.0,
+            ltq=10,
+            volume=10_000,
+            oi=0,
+            bid=799.9,
+            ask=800.1,
+            bid_qty=100,
+            ask_qty=100,
+            atp=800.0,
+            exchange_ts_ns=self.now_ns,
+            recv_ts_ns=self.now_ns,
+        )
+        # Worst-case MPP limit = 801.60 -> stop_dist = 11.60 -> int(75/11.60) = 6 qty (risk Rs 69.60 <= 75)
+        sig = self._make_signal(ref=800.0, sl=790.0)
+        dec = await fw.evaluate(sig, sbin, tick, {}, available_margin=100_000.0)
+        self.assertTrue(dec.approved)
+        self.assertEqual(dec.approved_qty, 6)
+        self.assertLessEqual(dec.approved_qty * dec.limit_price, 10_000.0)
+        self.assertLessEqual(dec.approved_qty * abs(dec.limit_price - sig.stop_loss), 75.0)
+
+        # Already deployed 9,500 notional on another symbol -> cannot exceed 10,000
+        existing = {
+            "INFY-EQ": Position(
+                symbol="INFY-EQ",
+                token="1594",
+                exchange=Exchange.NSE_CM,
+                product=ProductType.MIS,
+                side=Side.BUY,
+                quantity=5,
+                avg_entry_price=1900.0,
+                ltp=1900.0,
+                strategy_id="orb_vwap_momentum",
+            )
+        }
+        dec2 = await fw.evaluate(sig, sbin, tick, existing, available_margin=100_000.0)
+        self.assertFalse(dec2.approved)
+        self.assertIn("insufficient_size_for_lot", dec2.reason)
+
+    async def test_max_trades_per_day_and_loss_streak_cooldown(self) -> None:
+        cfg = RiskConfig(
+            total_capital_inr=10_000.0,
+            enforce_notional_ledger=True,
+            max_deployed_notional_inr=10_000.0,
+            risk_per_trade_inr=75.0,
+            max_daily_loss_inr=500.0,
+            max_trades_per_day=3,
+            max_consecutive_losses=2,
+            consecutive_loss_cooldown_sec=1800,
+        )
+        fw = RiskFirewall(cfg, self.clock, self.redis, self.mpp)
+        tick = self._make_tick(1000.0)
+        sig = self._make_signal(ref=1000.0, sl=990.0)
+
+        fw.record_trade_result(-60.0, self.now_ns)
+        fw.record_trade_result(-60.0, self.now_ns)
+        dec_cd = await fw.evaluate(sig, self.inst, tick, {})
+        self.assertFalse(dec_cd.approved)
+        self.assertIn("LOSS_STREAK_COOLDOWN", dec_cd.reason)
+
+        # Advance past cooldown and hit max_trades_per_day=3
+        self.clock.set_simulated_ns(self.now_ns + 1900 * 1_000_000_000)
+        fw.record_trade_result(80.0, self.clock.now_ns())
+        dec_cap = await fw.evaluate(sig, self.inst, self._make_tick(1000.0, age_ms=-1900000), {})
+        self.assertFalse(dec_cap.approved)
+        self.assertIn("MAX_TRADES_PER_DAY_REACHED", dec_cap.reason)
+
+    async def test_circuit_band_and_options_disabled(self) -> None:
+        cfg = RiskConfig(allow_options_trading=False, circuit_band_buffer_pct=1.0)
+        fw = RiskFirewall(cfg, self.clock, self.redis, self.mpp)
+
+        opt_inst = Instrument(
+            exchange=Exchange.NSE_FO,
+            token="999",
+            symbol="NIFTY",
+            trading_symbol="NIFTY26DEC24000CE",
+            instrument_type="OPTIDX",
+            lot_size=75,
+        )
+        dec_opt = await fw.evaluate(self._make_signal(), opt_inst, self._make_tick(120.0), {})
+        self.assertFalse(dec_opt.approved)
+        self.assertEqual(dec_opt.reason, "OPTIONS_TRADING_DISABLED")
+
+        banded_inst = Instrument(
+            exchange=Exchange.NSE_CM,
+            token="2885",
+            symbol="RELIANCE",
+            trading_symbol="RELIANCE-EQ",
+            lower_circuit=900.0,
+            upper_circuit=1005.0,  # 1000 is within 1% of 1005 upper circuit
+        )
+        dec_band = await fw.evaluate(self._make_signal(), banded_inst, self._make_tick(1000.0), {})
+        self.assertFalse(dec_band.approved)
+        self.assertIn("CIRCUIT_BAND_BLOCKED", dec_band.reason)
+
 
 if __name__ == "__main__":
     unittest.main()

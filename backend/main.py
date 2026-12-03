@@ -34,7 +34,12 @@ from backend.core.models import (
 )
 from backend.engine.regime import RegimeDetector
 from backend.engine.ring_buffer import MultiTimeframeBarManager
-from backend.engine.strategy import BaseStrategy, ORB_VWAP_Momentum, VWAP_MeanReversion
+from backend.engine.strategy import (
+    BaseStrategy,
+    ORB_VWAP_Momentum,
+    VWAP_MeanReversion,
+    VWAP_Pullback,
+)
 from backend.execution.order_manager import OrderManager
 from backend.execution.trailing_stop import TrailingStopManager
 from backend.risk.firewall import RiskFirewall
@@ -91,6 +96,7 @@ class TradingEngineRuntime:
         self.strategies: list[BaseStrategy] = [
             ORB_VWAP_Momentum(settings.strategies.orb_vwap_momentum),
             VWAP_MeanReversion(settings.strategies.vwap_mean_reversion),
+            VWAP_Pullback(settings.strategies.vwap_pullback),
         ]
 
         self.mpp_calc = MPPCalculator(
@@ -156,6 +162,29 @@ class TradingEngineRuntime:
         self._running = False
 
         self.order_manager.set_fill_callback(self._on_order_fill)
+        self.risk_firewall.set_flatten_callback(
+            lambda reason: self.trailing_stop.flatten_all_positions(
+                positions=self.positions,
+                instruments=self.instruments,
+                latest_ticks=self.latest_ticks,
+                reason=reason,
+            )
+        )
+        if isinstance(self.broker, PaperBroker):
+            self.broker.set_order_fill_callback(self._on_paper_resting_fill)
+
+    async def _on_paper_resting_fill(self, ord_rec: dict[str, Any]) -> None:
+        from backend.core.models import OrderStatus
+
+        boid = str(ord_rec.get("nOrdNo") or "")
+        if not boid:
+            return
+        await self.order_manager.apply_broker_update(
+            boid,
+            OrderStatus.FILLED,
+            filled_qty=int(ord_rec.get("fldQty") or ord_rec.get("qty") or 0),
+            avg_fill_price=float(ord_rec.get("avgPrc") or ord_rec.get("prc") or 0.0),
+        )
 
     async def start(self) -> None:
         self._running = True
@@ -336,6 +365,9 @@ class TradingEngineRuntime:
             )
             self.positions[sym] = new_pos
             await self.redis_store.set_position(new_pos)
+            inst = self.instruments.get(sym)
+            if inst is not None:
+                await self.trailing_stop.arm_protective_stop(new_pos, inst)
             await self.telegram.send(
                 f"📈 *FILLED {req.side.value}* `{sym}` x `{order.filled_qty}` @ `₹{fill_px:.2f}`\nSL: `₹{sl:.2f}` | TGT: `₹{tgt:.2f}`"
             )
@@ -362,10 +394,13 @@ class TradingEngineRuntime:
             if net > 0:
                 self.win_count += 1
             self.risk_firewall.update_realized_pnl(self.realized_net_pnl)
+            self.risk_firewall.record_trade_result(net, order.filled_ts_ns)
 
             pos.quantity -= closed_qty
             await self.redis_store.set_position(pos)
             if pos.quantity <= 0:
+                if pos.sl_order_id and pos.sl_order_id != order.client_order_id:
+                    await self.order_manager.cancel_order(pos.sl_order_id)
                 self.positions.pop(sym, None)
 
             await self.telegram.send(
@@ -492,6 +527,14 @@ class TradingEngineRuntime:
                 "total_net": round(self.realized_net_pnl + unrealized, 2),
                 "trade_count": self.trade_count,
                 "win_count": self.win_count,
+            },
+            "budget": {
+                "notional_cap": self.risk_firewall.effective_notional_cap(),
+                "deployed_notional": round(self.risk_firewall.deployed_notional(self.positions), 2),
+                "remaining_budget": round(self.risk_firewall.remaining_budget_inr(self.positions), 2),
+                "trades_today": self.risk_firewall._trades_today,
+                "max_trades_per_day": self.settings.risk.max_trades_per_day,
+                "consecutive_losses": self.risk_firewall._consecutive_losses,
             },
             "strategies": [
                 {"strategy_id": s.strategy_id, "enabled": s.enabled}

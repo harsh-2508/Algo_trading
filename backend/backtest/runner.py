@@ -8,12 +8,12 @@ import time as py_time
 
 import numpy as np
 
-from backend.backtest.charges import SegmentType
+from backend.backtest.charges import ChargeRates, SegmentType
 from backend.backtest.engine import BacktestEngine, BacktestReport
 from backend.core.clock import IST, MarketClock
 from backend.core.config import load_settings
 from backend.core.logger import configure_logging
-from backend.core.models import Exchange, Instrument, Tick
+from backend.core.models import Exchange, Instrument, OrderStatus, Tick
 
 
 _BASE_PRICES: dict[str, float] = {
@@ -25,19 +25,19 @@ _BASE_PRICES: dict[str, float] = {
     "SBIN": 825.0,
 }
 
-# Scenario archetypes cycled across trading days & symbols to exercise both
-# ORB_VWAP_Momentum, VWAP_MeanReversion, regime chop filters, SL/trailing/targets,
-# and 15:12 IST auto-square-off.
+# Realistic intraday market regimes cycled across days & symbols:
+# exercises ORB_VWAP_Momentum, VWAP_Pullback (1m), VWAP_MeanReversion (3m),
+# Chop filter, protective SL, trailing stops, and 15:12 IST square-off.
 _DAY_REGIMES = [
     "BULL_ORB_TREND",
+    "VWAP_PULLBACK_UP",
     "MEAN_REVERT_SWING",
     "BEAR_ORB_TREND",
+    "VWAP_PULLBACK_DOWN",
     "CHOP_SQUEEZE",
     "BULL_ORB_LATE_FADE",
     "MEAN_REVERT_DOUBLE",
-    "BEAR_ORB_GAP",
     "BULL_ORB_STRONG",
-    "MEAN_REVERT_SWING",
     "TREND_HOLD_1512",
 ]
 
@@ -59,21 +59,19 @@ def _next_trading_days(clock: MarketClock, start: date, count: int) -> list[date
 def generate_historical_style_ticks(
     instruments: dict[str, Instrument],
     clock: MarketClock,
-    num_days: int = 10,
-    start_date: date = date(2026, 11, 16),
+    num_days: int = 20,
+    start_date: date = date(2026, 11, 2),
     step_sec: int = 30,
     seed: int = 42,
 ) -> tuple[list[Tick], list[date]]:
-    """Generate realistic multi-day NSE intraday tick stream across 6 symbols."""
+    """Generate realistic multi-day NSE intraday tick stream (builds 1m/3m/5m/15m bars)."""
     rng = np.random.default_rng(seed)
     trading_days = _next_trading_days(clock, start_date, num_days)
     unique_insts = list({i.token: i for i in instruments.values()}.values())
 
-    # Maintain day-to-day base price continuity
     spot_prices = {inst.symbol: _BASE_PRICES.get(inst.symbol, 1500.0) for inst in unique_insts}
     all_ticks: list[Tick] = []
 
-    # Session from 09:15:00 IST to 15:20:00 IST (includes 15:12 auto square-off)
     session_seconds = (15 * 60 + 20 - (9 * 60 + 15)) * 60
     steps_per_day = session_seconds // step_sec
 
@@ -81,26 +79,24 @@ def generate_historical_style_ticks(
         day_open_dt = datetime.combine(day, time(9, 15, 0), tzinfo=IST)
         day_open_ns = int(day_open_dt.timestamp() * 1_000_000_000)
 
-        # Precompute per-symbol intraday price & volume paths for this day
         sym_paths: dict[str, list[tuple[float, int, int]]] = {}
         for sym_idx, inst in enumerate(unique_insts):
             scenario = _DAY_REGIMES[(day_idx + sym_idx * 2) % len(_DAY_REGIMES)]
             base = spot_prices[inst.symbol]
-            px = base * (1.0 + float(rng.normal(0.0, 0.0025)))
+            px = base * (1.0 + float(rng.normal(0.0, 0.0022)))
             cum_vol = 0
             path: list[tuple[float, int, int]] = []
 
-            # Opening range is first 15 mins => 30 steps when step_sec=30
             orb_steps = (15 * 60) // step_sec
-            mr_start_steps = (90 * 60) // step_sec  # After ~10:45 IST (30+ 3m bars built)
+            mr_start_steps = (90 * 60) // step_sec
+            pb_start_steps = (65 * 60) // step_sec  # After 30+ 1m bars establish rising/falling VWAP
 
             for s in range(steps_per_day):
-                ltq = int(rng.integers(55, 110))
+                ltq = int(rng.integers(55, 115))
                 drift = 0.0
                 noise_scale = 0.00028
 
                 if scenario in {"BULL_ORB_TREND", "BULL_ORB_STRONG"}:
-                    # 09:15-09:30 (s=0..29): establish ~0.55% ORB range, ending near upper mid
                     if s < 10:
                         drift = -0.00050
                     elif s < 22:
@@ -108,17 +104,43 @@ def generate_historical_style_ticks(
                     elif s < orb_steps:
                         drift = -0.00035
                     elif s < orb_steps + 10:
-                        # Tight coil right under ORB high (09:30-09:35)
                         drift = 0.00010
                     elif s < orb_steps + 20:
-                        # Clean 5m breakout bar (09:35-09:40) with institutional volume surge
                         drift = 0.00060 if scenario != "BULL_ORB_STRONG" else 0.00075
                         ltq = int(rng.integers(180, 260))
                     elif s < orb_steps + 90:
-                        # Follow-through trend hitting 1R breakeven + 2.5R target / ATR trail
-                        drift = 0.00022 if scenario == "BULL_ORB_STRONG" else 0.00014
+                        drift = 0.00020 if scenario == "BULL_ORB_STRONG" else 0.00014
                     else:
                         drift = math.sin(s * 0.08) * 0.00018
+                elif scenario == "VWAP_PULLBACK_UP":
+                    noise_scale = 0.00020
+                    if s < pb_start_steps:
+                        # Steady morning uptrend establishing ADX > 23 & rising VWAP
+                        drift = 0.00014 + math.sin(s * 0.25) * 0.00015
+                    elif s < pb_start_steps + 8:
+                        # Controlled 4-minute pullback into rising VWAP zone
+                        drift = -0.00055
+                    elif s < pb_start_steps + 14:
+                        # Reclaim bounce off VWAP with volume
+                        drift = 0.00045
+                        ltq = int(rng.integers(140, 210))
+                    elif s < pb_start_steps + 75:
+                        drift = 0.00018
+                    else:
+                        drift = math.sin(s * 0.1) * 0.00015
+                elif scenario == "VWAP_PULLBACK_DOWN":
+                    noise_scale = 0.00020
+                    if s < pb_start_steps:
+                        drift = -0.00014 + math.sin(s * 0.25) * 0.00015
+                    elif s < pb_start_steps + 8:
+                        drift = 0.00055
+                    elif s < pb_start_steps + 14:
+                        drift = -0.00045
+                        ltq = int(rng.integers(140, 210))
+                    elif s < pb_start_steps + 75:
+                        drift = -0.00018
+                    else:
+                        drift = math.sin(s * 0.1) * 0.00015
                 elif scenario == "TREND_HOLD_1512":
                     if s < 10:
                         drift = -0.00045
@@ -127,15 +149,13 @@ def generate_historical_style_ticks(
                     elif s < orb_steps:
                         drift = -0.00030
                     elif s < int(steps_per_day * 0.82):
-                        # Range-bound inside ORB through midday
                         drift = math.sin(s * 0.16) * 0.00015
                     elif s < int(steps_per_day * 0.86):
-                        # Late breakout around 14:20-14:35 IST carried into 15:12 square-off
                         drift = 0.00045
                         ltq = int(rng.integers(190, 270))
                     else:
                         drift = 0.00005
-                elif scenario in {"BEAR_ORB_TREND", "BEAR_ORB_GAP"}:
+                elif scenario == "BEAR_ORB_TREND":
                     if s < 10:
                         drift = 0.00050
                     elif s < 22:
@@ -164,17 +184,14 @@ def generate_historical_style_ticks(
                         drift = 0.00060
                         ltq = int(rng.integers(180, 260))
                     elif s < orb_steps + 65:
-                        # Failed breakout reversal hitting stop-loss
                         drift = -0.00045
                     else:
                         drift = 0.00010
                 elif scenario in {"MEAN_REVERT_SWING", "MEAN_REVERT_DOUBLE"}:
                     noise_scale = 0.00022
                     if s < mr_start_steps:
-                        # Balanced morning oscillation keeping ADX < 22
                         drift = math.sin(s * 0.35) * 0.00045
                     else:
-                        # Push to -2 sigma VWAP & RSI <= 28, snap back, and optionally +2 sigma
                         cycle = (s - mr_start_steps) % 84
                         if cycle < 18:
                             drift = -0.00080
@@ -198,7 +215,6 @@ def generate_historical_style_ticks(
             spot_prices[inst.symbol] = path[-1][0]
             sym_paths[inst.symbol] = path
 
-        # Emit ticks interleaved chronologically across all symbols
         for s in range(steps_per_day):
             ts_ns = day_open_ns + s * step_sec * 1_000_000_000
             for inst in unique_insts:
@@ -226,80 +242,120 @@ def generate_historical_style_ticks(
     return all_ticks, trading_days
 
 
-def print_backtest_report(report: BacktestReport, trading_days: list[date], tick_count: int, elapsed_sec: float) -> None:
+def print_backtest_report(
+    title: str,
+    report: BacktestReport,
+    trading_days: list[date],
+    tick_count: int,
+    elapsed_sec: float,
+    engine: BacktestEngine | None = None,
+) -> None:
     ret_pct = ((report.ending_capital - report.starting_capital) / report.starting_capital) * 100.0
-    print("=" * 84)
-    print("  KOTAK NEO ALGO PLATFORM — HISTORICAL-STYLE MULTI-DAY BACKTEST REPORT")
-    print("=" * 84)
-    print(f"  Period            : {trading_days[0].isoformat()} to {trading_days[-1].isoformat()} ({len(trading_days)} NSE trading days)")
-    print(f"  Ticks Replayed    : {tick_count:,} across 6 NSE_CM symbols ({elapsed_sec:.2f}s wall time)")
-    print(f"  Starting Capital  : ₹{report.starting_capital:,.2f}")
+    avg_notional = (
+        float(np.mean([t.entry_price * t.quantity for t in report.trades]))
+        if report.trades
+        else 0.0
+    )
+    cost_drag_pct = (
+        (report.total_charges / sum(t.entry_price * t.quantity for t in report.trades) * 100.0)
+        if report.trades
+        else 0.0
+    )
+
+    print("=" * 88)
+    print(f"  {title}")
+    print("=" * 88)
+    print(
+        f"  Period            : {trading_days[0].isoformat()} to {trading_days[-1].isoformat()} "
+        f"({len(trading_days)} NSE trading days)"
+    )
+    print(f"  Ticks Replayed    : {tick_count:,} across 6 NSE_CM symbols ({elapsed_sec:.2f}s)")
+    print(f"  Starting Capital  : ₹{report.starting_capital:,.2f} (Notional Cap enforced)")
     print(f"  Ending Capital    : ₹{report.ending_capital:,.2f} ({ret_pct:+.2f}%)")
     print(f"  Gross P&L         : ₹{report.gross_pnl:+,.2f}")
-    print(f"  Total Statutory   : ₹{report.total_charges:,.2f}  (STT + NSE Txn + SEBI + Stamp + 18% GST)")
+    print(
+        f"  Total Statutory   : ₹{report.total_charges:,.2f} "
+        f"(Avg Round-Trip Cost Drag: {cost_drag_pct:.3f}% on avg ₹{avg_notional:,.0f} pos)"
+    )
     print(f"  Net Realized P&L  : ₹{report.net_pnl:+,.2f}")
-    print(f"  Total Trades      : {report.total_trades}  (Wins: {report.winning_trades} | Losses: {report.losing_trades} | Win Rate: {report.win_rate_pct:.2f}%)")
-    print(f"  Profit Factor     : {report.profit_factor:.2f}")
-    print(f"  Max Drawdown      : ₹{report.max_drawdown_inr:,.2f} ({report.max_drawdown_pct:.2f}%)")
-    print(f"  Sharpe Ratio      : {report.sharpe_ratio:.2f}")
+    print(
+        f"  Trades / Win Rate : {report.total_trades} "
+        f"(W: {report.winning_trades} | L: {report.losing_trades} | {report.win_rate_pct:.2f}%)"
+    )
+    print(
+        f"  Expectancy/Trade  : ₹{report.expectancy_inr:+.2f} ({report.expectancy_r:+.3f}R) | "
+        f"AvgWin=₹{report.avg_win_inr:+.2f} | AvgLoss=₹{report.avg_loss_inr:+.2f} | "
+        f"Payoff={report.payoff_ratio:.2f}"
+    )
+    print(
+        f"  Risk Metrics      : ProfitFactor={report.profit_factor:.2f} | "
+        f"MaxDD=₹{report.max_drawdown_inr:,.2f} ({report.max_drawdown_pct:.2f}%) | "
+        f"Sharpe={report.sharpe_ratio:.2f}"
+    )
 
-    # Strategy breakdown
     by_strat: dict[str, list] = defaultdict(list)
-    by_sym: dict[str, list] = defaultdict(list)
     by_reason: dict[str, int] = defaultdict(int)
-    stt_total = txn_total = sebi_total = ipft_total = gst_total = stamp_total = brok_total = 0.0
-
     for t in report.trades:
         by_strat[t.strategy_id].append(t)
-        by_sym[t.symbol].append(t)
         by_reason[t.reason] += 1
-        stt_total += t.charges.stt
-        txn_total += t.charges.exchange_txn
-        sebi_total += t.charges.sebi_fee
-        ipft_total += t.charges.ipft
-        gst_total += t.charges.gst
-        stamp_total += t.charges.stamp_duty
-        brok_total += t.charges.brokerage
 
-    print("-" * 84)
-    print("  STRATEGY BREAKDOWN")
+    print("-" * 88)
+    print("  STRATEGY BREAKDOWN (AFTER-COST EXPECTANCY)")
     for strat_id, trades in sorted(by_strat.items()):
         w = sum(1 for t in trades if t.net_pnl > 0)
         wr = (w / len(trades) * 100.0) if trades else 0.0
         net = sum(t.net_pnl for t in trades)
-        gross = sum(t.gross_pnl for t in trades)
-        print(f"  - {strat_id:<22}: {len(trades):>3} trades | WinRate={wr:>5.1f}% | Gross=₹{gross:>+9,.2f} | Net=₹{net:>+9,.2f}")
+        exp = net / len(trades)
+        exp_r = float(np.mean([t.r_multiple for t in trades]))
+        print(
+            f"  - {strat_id:<22}: {len(trades):>3} trades | WR={wr:>5.1f}% | "
+            f"Net=₹{net:>+8,.2f} | Expectancy=₹{exp:>+6.2f} ({exp_r:+.2f}R)"
+        )
 
-    print("-" * 84)
-    print("  SYMBOL BREAKDOWN")
-    for sym, trades in sorted(by_sym.items()):
-        w = sum(1 for t in trades if t.net_pnl > 0)
-        net = sum(t.net_pnl for t in trades)
-        print(f"  - {sym:<15}: {len(trades):>3} trades | Wins={w:>2}/{len(trades):<2} | Net=₹{net:>+9,.2f}")
+    print("-" * 88)
+    print("  EXIT REASONS      :", ", ".join(f"{k}={v}" for k, v in sorted(by_reason.items())))
 
-    print("-" * 84)
-    print("  EXIT REASONS & STATUTORY CHARGES")
-    print("  Exit Reasons      :", ", ".join(f"{k}={v}" for k, v in sorted(by_reason.items())))
-    print(
-        f"  Charge Components : Brokerage=₹{brok_total:,.2f} | STT=₹{stt_total:,.2f} | "
-        f"NSE=₹{txn_total:,.2f} | SEBI+IPFT=₹{sebi_total + ipft_total:,.2f} | "
-        f"Stamp=₹{stamp_total:,.2f} | GST=₹{gst_total:,.2f}"
-    )
-
-    print("  SAMPLE TRADES (FIRST 15)")
-    if report.trades:
-        print(f"  {'DATE/TIME IST':<17} {'SYMBOL':<13} {'SIDE':<5} {'QTY':>5} {'ENTRY':>9} {'EXIT':>9} {'NET P&L':>10}  {'REASON'}")
-        for t in report.trades[:15]:
-            dt_str = datetime.fromtimestamp(t.entry_ts_ns / 1e9, tz=IST).strftime("%m-%d %H:%M")
-            print(
-                f"  {dt_str:<17} {t.symbol:<13} {t.side:<5} {t.quantity:>5} "
-                f"{t.entry_price:>9.2f} {t.exit_price:>9.2f} {t.net_pnl:>+10.2f}  {t.reason}"
+    if engine is not None:
+        orders = engine._order_mgr.all_orders()
+        rejected = [o for o in orders if o.status == OrderStatus.RISK_REJECTED]
+        rej_reasons: dict[str, int] = defaultdict(int)
+        for r in rejected:
+            key = (r.rejection_reason or "UNKNOWN").split(":")[0]
+            rej_reasons[key] += 1
+        print(
+            f"  Risk Audit        : TotalOrders={len(orders)} | RiskRejected={len(rejected)}"
+            + (
+                (" -> " + ", ".join(f"{k}={v}" for k, v in sorted(rej_reasons.items())))
+                if rej_reasons
+                else ""
             )
-    print("=" * 84)
+        )
+    print("=" * 88)
 
 
-async def run_default_backtest() -> BacktestReport:
-    configure_logging("WARNING")
+async def _run_slice(
+    settings,
+    instruments: dict[str, Instrument],
+    ticks: list[Tick],
+    days: list[date],
+    title: str,
+    flat_brokerage: bool = False,
+) -> BacktestReport:
+    rates = ChargeRates(flat_brokerage_mode=flat_brokerage)
+    engine = BacktestEngine(
+        settings=settings,
+        segment=SegmentType.EQUITY_INTRADAY,
+        charge_rates=rates,
+    )
+    t0 = py_time.perf_counter()
+    report = await engine.run(ticks=ticks, instruments=instruments)
+    elapsed = py_time.perf_counter() - t0
+    print_backtest_report(title, report, days, len(ticks), elapsed, engine=engine)
+    return report
+
+
+async def run_default_backtest() -> tuple[BacktestReport, BacktestReport, BacktestReport]:
+    configure_logging("ERROR")
     settings = load_settings()
     clock = MarketClock(settings.schedule)
 
@@ -313,32 +369,45 @@ async def run_default_backtest() -> BacktestReport:
             lot_size=sym_cfg.lot_size,
             tick_size=sym_cfg.tick_size,
             freeze_qty=sym_cfg.freeze_qty,
+            # Wide +/-20% circuit bands across 20-day continuous simulation
+            lower_circuit=_round_tick(_BASE_PRICES.get(sym_cfg.symbol, 1500.0) * 0.80),
+            upper_circuit=_round_tick(_BASE_PRICES.get(sym_cfg.symbol, 1500.0) * 1.20),
         )
         instruments[inst.symbol] = inst
 
-    ticks, trading_days = generate_historical_style_ticks(instruments, clock, num_days=10)
-    engine = BacktestEngine(settings=settings, segment=SegmentType.EQUITY_INTRADAY)
+    all_ticks, trading_days = generate_historical_style_ticks(
+        instruments, clock, num_days=20, start_date=date(2026, 11, 2), step_sec=30, seed=42
+    )
+    split_day = trading_days[10]
+    split_ns = int(datetime.combine(split_day, time(0, 0, 0), tzinfo=IST).timestamp() * 1e9)
+    in_sample_ticks = [t for t in all_ticks if t.recv_ts_ns < split_ns]
+    oos_ticks = [t for t in all_ticks if t.recv_ts_ns >= split_ns]
 
-    t0 = py_time.perf_counter()
-    report = await engine.run(ticks=ticks, instruments=instruments)
-    elapsed = py_time.perf_counter() - t0
-
-    print_backtest_report(report, trading_days, len(ticks), elapsed)
-
-    # Risk Firewall audit summary
-    from backend.core.models import OrderStatus
-
-    orders = engine._order_mgr.all_orders()
-    rejected = [o for o in orders if o.status == OrderStatus.RISK_REJECTED]
-    filled = [o for o in orders if o.status == OrderStatus.FILLED]
-    rej_reasons: dict[str, int] = defaultdict(int)
-    for r in rejected:
-        rej_reasons[r.rejection_reason or "UNKNOWN"] += 1
-    print(f"  Order Audit       : Total={len(orders)} | Filled={len(filled)} | RiskRejected={len(rejected)}")
-    if rej_reasons:
-        print("  Risk Rejections   :", ", ".join(f"{k}={v}" for k, v in sorted(rej_reasons.items())))
-    print("=" * 84)
-    return report
+    is_report = await _run_slice(
+        settings,
+        instruments,
+        in_sample_ticks,
+        trading_days[:10],
+        "WALK-FORWARD IN-SAMPLE (DAYS 1-10) — ₹10,000 CAP + 0.03% BROKERAGE",
+        flat_brokerage=False,
+    )
+    oos_report = await _run_slice(
+        settings,
+        instruments,
+        oos_ticks,
+        trading_days[10:],
+        "WALK-FORWARD OUT-OF-SAMPLE (DAYS 11-20) — ₹10,000 CAP + 0.03% BROKERAGE",
+        flat_brokerage=False,
+    )
+    oos_flat_report = await _run_slice(
+        settings,
+        instruments,
+        oos_ticks,
+        trading_days[10:],
+        "OUT-OF-SAMPLE COST STRESS TEST (DAYS 11-20) — FLAT ₹20/ORDER BROKERAGE",
+        flat_brokerage=True,
+    )
+    return is_report, oos_report, oos_flat_report
 
 
 if __name__ == "__main__":

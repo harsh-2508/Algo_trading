@@ -40,12 +40,20 @@ class BrokerConfig(BaseModel):
 
 class RiskConfig(BaseModel):
     total_capital_inr: float = 500000.0
+    enforce_notional_ledger: bool = False
+    max_deployed_notional_inr: float = 10000.0
+    risk_per_trade_inr: float = 0.0
     risk_per_trade_pct: float = 0.75
     max_daily_drawdown_pct: float = 2.50
     max_daily_loss_inr: float = 12500.0
     max_open_positions: int = 5
     max_position_notional_inr: float = 250000.0
     max_portfolio_exposure_inr: float = 1000000.0
+    max_trades_per_day: int = 0
+    max_consecutive_losses: int = 0
+    consecutive_loss_cooldown_sec: int = 2700
+    circuit_band_buffer_pct: float = 1.0
+    allow_options_trading: bool = True
     max_orders_per_second: float = 8.0
     mpp_buffer_pct: float = 0.20
     max_spread_bps: float = 25.0
@@ -61,6 +69,8 @@ class ExecutionConfig(BaseModel):
     breakeven_trigger_r: float = 1.0
     breakeven_buffer_pct: float = 0.05
     trailing_atr_multiplier: float = 1.5
+    place_broker_sl_order: bool = True
+    sl_limit_slippage_pct: float = 0.25
 
 
 class StorageConfig(BaseModel):
@@ -113,6 +123,23 @@ class MeanReversionStrategyConfig(BaseModel):
     cooldown_bars: int = 4
 
 
+class VWAPPullbackStrategyConfig(BaseModel):
+    enabled: bool = True
+    timeframe_sec: int = 60  # 1-minute intraday pullback execution
+    ema_fast: int = 9
+    ema_slow: int = 21
+    adx_period: int = 14
+    min_adx_trend: float = 18.0
+    vwap_pullback_band_pct: float = 0.25
+    vwap_slope_bars: int = 5
+    atr_period: int = 14
+    stop_atr_mult: float = 1.25
+    target_r_mult: float = 2.00
+    cooldown_bars: int = 5
+    min_rel_volume: float = 0.90
+    blocked_symbols: list[str] = Field(default_factory=list)
+
+
 class RegimeDetectorConfig(BaseModel):
     adx_trend_threshold: float = 23.0
     adx_chop_floor: float = 14.0
@@ -124,6 +151,9 @@ class StrategiesBundle(BaseModel):
     orb_vwap_momentum: ORBStrategyConfig = Field(default_factory=ORBStrategyConfig)
     vwap_mean_reversion: MeanReversionStrategyConfig = Field(
         default_factory=MeanReversionStrategyConfig
+    )
+    vwap_pullback: VWAPPullbackStrategyConfig = Field(
+        default_factory=VWAPPullbackStrategyConfig
     )
     regime_detector: RegimeDetectorConfig = Field(default_factory=RegimeDetectorConfig)
 
